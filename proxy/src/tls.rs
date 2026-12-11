@@ -21,7 +21,13 @@ pub fn get_tls_client_config() -> tokio_rustls::rustls::ClientConfig {
    let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-   let mut config = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth();
+   #[expect(deprecated, reason = "Preserve the existing Ring TLS backend")]
+   let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+   let mut config = tokio_rustls::rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_root_certificates(root_store)
+      .with_no_client_auth();
 
    config.resumption = tokio_rustls::rustls::client::Resumption::default();
    config.enable_sni = crate::statics::ARGS.sni;

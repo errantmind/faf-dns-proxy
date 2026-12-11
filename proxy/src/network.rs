@@ -22,6 +22,29 @@ pub struct UpstreamQuery {
    pub deadline: tokio::time::Instant,
 }
 
+pub enum UpstreamFailure {
+   ForegroundQueue,
+   BackgroundQueue,
+   Connection,
+   Write,
+}
+
+static UPSTREAM_FAILURES: [[std::sync::atomic::AtomicU64; 4]; crate::statics::DNS_SERVERS.len()] =
+   [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; crate::statics::DNS_SERVERS.len()];
+
+pub fn report_upstream_failure(upstream_dns_index: usize, failure: UpstreamFailure, error: impl std::fmt::Display) {
+   let (stage, action) = match failure {
+      UpstreamFailure::ForegroundQueue => ("foreground queue", "skipped resolver"),
+      UpstreamFailure::BackgroundQueue => ("background queue", "skipped resolver"),
+      UpstreamFailure::Connection => ("connection", "retrying"),
+      UpstreamFailure::Write => ("write", "reconnecting"),
+   };
+   let count = UPSTREAM_FAILURES[upstream_dns_index][failure as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+   if count.is_power_of_two() {
+      eprintln!("Upstream {} {stage}: {error}; {action} ({count}x)", crate::statics::DNS_SERVERS[upstream_dns_index].socket_addr);
+   }
+}
+
 #[cfg(target_os = "linux")]
 static EBPF_CLIENT_MANAGER: once_cell::sync::OnceCell<crate::ebpf_client::EbpfClientManager> = once_cell::sync::OnceCell::new();
 
@@ -35,155 +58,118 @@ pub fn initialize_ebpf_client_manager() {
 }
 
 pub async fn upstream_tls_handler(
-   client_msg_rx: kanal::AsyncReceiver<UpstreamQuery>,
-   background_msg_rx: Option<kanal::AsyncReceiver<UpstreamQuery>>,
+   mut client_msg_rx: crate::work_queue::Receiver<UpstreamQuery>,
+   mut background_msg_rx: crate::work_queue::Receiver<UpstreamQuery>,
    upstream_dns_index: usize,
    listener_addr: std::sync::Arc<tokio::net::UdpSocket>,
 ) {
    let tls_client_config = crate::tls::get_tls_client_config();
    let tls_connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_client_config)).early_data(true);
-
-   let upstream_dns = crate::statics::DNS_SERVERS[upstream_dns_index];
-
-   let (mut shutdown_writer_tx, mut shutdown_writer_rx) = tokio::sync::oneshot::channel();
-   let (mut shutdown_reader_tx, mut shutdown_reader_rx) = tokio::sync::oneshot::channel();
-   let mut tls_stream = connect(&tls_connector, &upstream_dns).await;
-   let (mut read_half, mut write_half) = tokio::io::split(tls_stream);
-   let mut write_handle = tokio::task::spawn(handle_writes(write_half, client_msg_rx, background_msg_rx.clone(), None, shutdown_writer_rx));
-   let mut read_handle = tokio::task::spawn(handle_reads(read_half, upstream_dns_index, listener_addr.clone(), shutdown_reader_rx));
+   let mut unsent_query = None;
 
    loop {
-      let (client_msg_rx, unsent_query) = tokio::select! {
-           write_result = &mut write_handle => {
-              // If our write handle has returned, we need to ensure the read handle is finished before we re-establish the connection
-              if !read_handle.is_finished() {
-                 shutdown_reader_tx.send(true).unwrap();
-                 let _ = read_handle.await;
-              }
+      let tls_stream = connect(&tls_connector, upstream_dns_index).await;
+      let (read_half, write_half) = tokio::io::split(tls_stream);
+      let (shutdown_writer_tx, shutdown_writer_rx) = tokio::sync::oneshot::channel();
+      let (shutdown_reader_tx, shutdown_reader_rx) = tokio::sync::oneshot::channel();
+      let mut write_handle = tokio::task::spawn(handle_writes(
+         write_half,
+         client_msg_rx,
+         background_msg_rx,
+         unsent_query,
+         shutdown_writer_rx,
+         upstream_dns_index,
+      ));
+      let mut read_handle = tokio::task::spawn(handle_reads(read_half, upstream_dns_index, listener_addr.clone(), shutdown_reader_rx));
 
-              write_result.unwrap()
-           },
-
-           _ = &mut read_handle => {
-              // If our read handle has returned, we need to ensure the write handle is finished before we re-establish the connection
-              if !write_handle.is_finished() {
-                 shutdown_writer_tx.send(true).unwrap();
-              }
-
-              write_handle.await.unwrap()
-        }
+      (client_msg_rx, background_msg_rx, unsent_query) = tokio::select! {
+         write_result = &mut write_handle => {
+            let _ = shutdown_reader_tx.send(true);
+            read_handle.await.unwrap();
+            write_result.unwrap()
+         },
+         read_result = &mut read_handle => {
+            read_result.unwrap();
+            let _ = shutdown_writer_tx.send(true);
+            write_handle.await.unwrap()
+         }
       };
-
-      (shutdown_writer_tx, shutdown_writer_rx) = tokio::sync::oneshot::channel();
-      (shutdown_reader_tx, shutdown_reader_rx) = tokio::sync::oneshot::channel();
-      tls_stream = connect(&tls_connector, &upstream_dns).await;
-
-      (read_half, write_half) = tokio::io::split(tls_stream);
-      write_handle =
-         tokio::task::spawn(handle_writes(write_half, client_msg_rx, background_msg_rx.clone(), unsent_query, shutdown_writer_rx));
-      read_handle = tokio::task::spawn(handle_reads(read_half, upstream_dns_index, listener_addr.clone(), shutdown_reader_rx));
    }
 }
 
 async fn handle_writes(
    mut write_half: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-   msg_rx: kanal::AsyncReceiver<UpstreamQuery>,
-   background_msg_rx: Option<kanal::AsyncReceiver<UpstreamQuery>>,
-   unsent_previous_query_maybe: Option<UpstreamQuery>,
+   msg_rx: crate::work_queue::Receiver<UpstreamQuery>,
+   background_msg_rx: crate::work_queue::Receiver<UpstreamQuery>,
+   mut unsent_previous_query: Option<UpstreamQuery>,
    mut shutdown_writer_rx: tokio::sync::oneshot::Receiver<bool>,
-) -> (kanal::AsyncReceiver<UpstreamQuery>, Option<UpstreamQuery>) {
-   // In the event we had an issue previously, we begin by resuming the previous failed request
-   if let Some(unsent_previous_query) = unsent_previous_query_maybe
-      && let Some(unsent_data) = write(&mut write_half, unsent_previous_query).await
-   {
-      return (msg_rx, Some(unsent_data));
-   }
-
-   let Some(background_msg_rx) = background_msg_rx else {
-      return handle_foreground_writes(write_half, msg_rx, shutdown_writer_rx).await;
-   };
-
+   upstream_dns_index: usize,
+) -> (crate::work_queue::Receiver<UpstreamQuery>, crate::work_queue::Receiver<UpstreamQuery>, Option<UpstreamQuery>) {
    loop {
-      // Drain already-queued foreground work before considering background work.
-      if let Ok(Some(data)) = msg_rx.try_recv() {
-         if let Some(unsent_data) = write(&mut write_half, data).await {
-            return (msg_rx, Some(unsent_data));
+      for _ in 0..64 {
+         match shutdown_writer_rx.try_recv() {
+            Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+               let retry = unsent_previous_query.filter(|query| query.deadline > tokio::time::Instant::now());
+               return (msg_rx, background_msg_rx, retry);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => (),
          }
-         continue;
-      }
 
-      tokio::select! {
-         biased;
-         shutdown_msg = &mut shutdown_writer_rx => {
-            match shutdown_msg {
-               Ok(_) => return (msg_rx, None),
-               Err(_) => panic!("Shutdown channel has been closed prematurely"),
+         let (query, background) = if let Some(query) = unsent_previous_query.take().or_else(|| msg_rx.try_recv()) {
+            (query, false)
+         } else if let Some(query) = background_msg_rx.try_recv() {
+            (query, true)
+         } else {
+            tokio::select! {
+               biased;
+               _ = &mut shutdown_writer_rx => return (msg_rx, background_msg_rx, None),
+               _ = msg_rx.notified() => (),
+               _ = background_msg_rx.notified() => (),
             }
-         },
-         query_msg = msg_rx.recv() => {
-            match query_msg {
-               Ok(data) => match write(&mut write_half, data).await {
-                  Some(unsent_data) => return (msg_rx, Some(unsent_data)),
-                  None => continue,
-               },
-               Err(_) => panic!("Query channel has been closed prematurely")
+            continue;
+         };
+
+         if let Err(error) = write(&mut write_half, &query, &mut shutdown_writer_rx).await {
+            match error {
+               WriteError::Shutdown => (),
+               WriteError::Timeout => report_upstream_failure(upstream_dns_index, UpstreamFailure::Write, "deadline expired"),
+               WriteError::Io(error) => report_upstream_failure(upstream_dns_index, UpstreamFailure::Write, error),
             }
-         },
-         query_msg = background_msg_rx.recv() => {
-            match query_msg {
-               Ok(data) => {
-                  // Background work is speculative and is never retried ahead of foreground work.
-                  let _ = write(&mut write_half, data).await;
-               },
-               Err(_) => continue,
-            }
-         },
+            let retry = !background && query.deadline > tokio::time::Instant::now();
+            return (msg_rx, background_msg_rx, retry.then_some(query));
+         }
       }
+      tokio::task::yield_now().await;
    }
 }
 
-async fn handle_foreground_writes(
-   mut write_half: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-   msg_rx: kanal::AsyncReceiver<UpstreamQuery>,
-   mut shutdown_writer_rx: tokio::sync::oneshot::Receiver<bool>,
-) -> (kanal::AsyncReceiver<UpstreamQuery>, Option<UpstreamQuery>) {
-   loop {
-      tokio::select! {
-         shutdown_msg = &mut shutdown_writer_rx => {
-            match shutdown_msg {
-               Ok(_) => return (msg_rx, None),
-               Err(_) => panic!("Shutdown channel has been closed prematurely"),
-            }
-         },
-         query_msg = msg_rx.recv() => {
-            match query_msg {
-               Ok(data) => match write(&mut write_half, data).await {
-                  Some(unsent_data) => return (msg_rx, Some(unsent_data)),
-                  None => continue,
-               },
-               Err(_) => panic!("Query channel has been closed prematurely")
-            }
-         },
-      }
-   }
+enum WriteError {
+   Shutdown,
+   Timeout,
+   Io(std::io::Error),
 }
 
 async fn write(
    write_half: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-   query: UpstreamQuery,
-) -> Option<UpstreamQuery> {
+   query: &UpstreamQuery,
+   shutdown_writer_rx: &mut tokio::sync::oneshot::Receiver<bool>,
+) -> Result<(), WriteError> {
    use tokio::io::AsyncWriteExt;
 
    if query.deadline <= tokio::time::Instant::now() {
-      return None;
+      return Ok(());
    }
 
-   match write_half.write_all(&query.data).await {
-      Ok(_) => match write_half.flush().await {
-         Ok(_) => None,
-         Err(_) => Some(query),
-      },
-      Err(_) => Some(query),
+   tokio::select! {
+      biased;
+      _ = shutdown_writer_rx => Err(WriteError::Shutdown),
+      result = tokio::time::timeout_at(query.deadline, async {
+         write_half.write_all(&query.data).await?;
+         write_half.flush().await
+      }) => match result {
+         Ok(result) => result.map_err(WriteError::Io),
+         Err(_) => Err(WriteError::Timeout),
+      }
    }
 }
 
@@ -379,44 +365,23 @@ async fn handle_reads(
 
 async fn connect(
    tls_connector: &tokio_rustls::TlsConnector,
-   upstream_dns: &crate::statics::UpstreamDnsServer,
+   upstream_dns_index: usize,
 ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-   const CONN_ERROR_SLEEP_MS: u64 = 1_000;
-
-   let mut connection_failures = 0;
-   let mut tls_failures = 0;
+   let upstream_dns = crate::statics::DNS_SERVERS[upstream_dns_index];
 
    loop {
-      let tcp_stream = match tokio::net::TcpStream::connect(upstream_dns.socket_addr).await {
-         Ok(conn) => conn,
-         Err(err) => {
-            connection_failures += 1;
-            if connection_failures > 1 && crate::util::is_power_of_2(connection_failures) {
-               eprintln!("failed {connection_failures}x times connecting to: {} with error: {err}", upstream_dns.socket_addr);
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(CONN_ERROR_SLEEP_MS)).await;
-            continue;
-         }
-      };
+      let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+         let tcp_stream = tokio::net::TcpStream::connect(upstream_dns.socket_addr).await?;
+         let _ = tcp_stream.set_nodelay(true);
+         tls_connector.connect(tokio_rustls::rustls::pki_types::ServerName::try_from(upstream_dns.server_name).unwrap(), tcp_stream).await
+      })
+      .await;
 
-      let _ = tcp_stream.set_linger(None);
-      let _ = tcp_stream.set_nodelay(true);
-
-      let tls_stream = match tls_connector
-         .connect(tokio_rustls::rustls::pki_types::ServerName::try_from(upstream_dns.server_name).unwrap(), tcp_stream)
-         .await
-      {
-         Ok(stream) => stream,
-         Err(err) => {
-            tls_failures += 1;
-            if tls_failures > 1 && crate::util::is_power_of_2(tls_failures) {
-               eprintln!("failed {tls_failures}x times establishing tls connection to: {} with error: {err}", upstream_dns.socket_addr);
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(CONN_ERROR_SLEEP_MS)).await;
-            continue;
-         }
-      };
-
-      break tls_stream;
+      match result {
+         Ok(Ok(stream)) => return stream,
+         Ok(Err(error)) => report_upstream_failure(upstream_dns_index, UpstreamFailure::Connection, error),
+         Err(_) => report_upstream_failure(upstream_dns_index, UpstreamFailure::Connection, "TCP/TLS timed out after 5s"),
+      }
+      tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
    }
 }

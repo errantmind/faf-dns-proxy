@@ -442,6 +442,10 @@ fn take_in_flight(question: &[u8], upstream_id: u16, predicate: impl FnOnce(&mut
    removed
 }
 
+pub fn in_flight_cancel(question: &[u8], upstream_id: u16) -> Option<InFlightEntry> {
+   take_in_flight(question, upstream_id, |entry| !entry.started_as_background)
+}
+
 pub fn background_refresh_mark_sent(cache_key: &CacheKey, upstream_id: u16) -> bool {
    if let Some(mut bucket) = DNS_IN_FLIGHT.get_mut(&cache_key.question)
       && let Some(entry) = bucket.entries_mut().find(|entry| entry.upstream_id == upstream_id)

@@ -27,12 +27,17 @@ mod statics;
 mod stats;
 mod tls;
 mod util;
+mod work_queue;
 
 #[cfg(target_os = "linux")]
 mod inspect_client;
 
 #[cfg(target_os = "linux")]
 mod ebpf_client;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 pub fn main() {
    if !statics::ARGS.daemon {

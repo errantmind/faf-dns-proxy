@@ -24,18 +24,20 @@ pub async fn go(port: u16) {
          std::sync::Arc::new(tokio::net::UdpSocket::bind(listener_addr).await.unwrap())
       };
 
-      let mut tx_channels: Vec<kanal::AsyncSender<crate::network::UpstreamQuery>> = Vec::with_capacity(crate::statics::DNS_SERVERS.len());
+      let mut tx_channels: Vec<crate::work_queue::Sender<crate::network::UpstreamQuery>> =
+         Vec::with_capacity(crate::statics::DNS_SERVERS.len());
       let mut background_tx_channels = Vec::with_capacity(crate::statics::DNS_SERVERS.len());
 
       for (dns_server_index, _) in crate::statics::DNS_SERVERS.iter().enumerate() {
-         let (tx, rx) = kanal::bounded_async::<crate::network::UpstreamQuery>(8_192);
-         let (background_tx, background_rx) = kanal::bounded_async::<crate::network::UpstreamQuery>(64);
-         tokio::task::spawn(crate::network::upstream_tls_handler(rx, Some(background_rx), dns_server_index, listener_socket.clone()));
+         let (tx, rx) = crate::work_queue::bounded::<crate::network::UpstreamQuery>(8_192);
+         let (background_tx, background_rx) = crate::work_queue::bounded::<crate::network::UpstreamQuery>(64);
+         tokio::task::spawn(crate::network::upstream_tls_handler(rx, background_rx, dns_server_index, listener_socket.clone()));
          tx_channels.push(tx);
          background_tx_channels.push(background_tx);
       }
 
-      let (refresh_tx, refresh_rx) = kanal::bounded_async::<crate::cache::RefreshEvent>(crate::statics::BACKGROUND_REFRESH_ACTIVE_LIMIT);
+      let (refresh_tx, refresh_rx) =
+         crate::work_queue::bounded::<crate::cache::RefreshEvent>(crate::statics::BACKGROUND_REFRESH_ACTIVE_LIMIT);
       crate::refresh::start(refresh_tx, refresh_rx, background_tx_channels);
 
       // Initialize eBPF client identification before starting main loop
@@ -209,15 +211,32 @@ pub async fn go(port: u16) {
             }
             crate::cache::InFlightRegistration::Leader { upstream_id, deadline } => {
                crate::stats::increment_cache_miss();
+               let question_len = question.len();
                crate::dns::set_id_network_byte_order(upstream_id, udp_segment);
 
                query_buf[..2].copy_from_slice(&(read_bytes as u16).to_be_bytes());
                let query = crate::network::UpstreamQuery { data: query_buf[0..read_bytes + 2].to_vec(), deadline };
-               for tx in &tx_channels {
-                  match tx.send(query.clone()).await {
-                     Ok(_) => (),
-                     Err(err) => panic!("{err}"),
+               let mut sends = 0;
+               for (upstream_dns_index, tx) in tx_channels.iter().enumerate() {
+                  if tx.try_send(query.clone()) {
+                     sends += 1;
+                  } else {
+                     crate::network::report_upstream_failure(upstream_dns_index, crate::network::UpstreamFailure::ForegroundQueue, "full");
+                  }
+               }
+               if sends == 0
+                  && let Some(entry) = crate::cache::in_flight_cancel(&query.data[14..14 + question_len], upstream_id)
+               {
+                  let response = &mut query_buf[2..read_bytes + 2];
+                  let Some(response_len) = crate::dns::create_servfail_response(response, question_len, settings) else {
+                     continue;
                   };
+                  for waiter in entry.waiters {
+                     crate::dns::set_id_network_byte_order(waiter.client_id, response);
+                     if let Err(err) = listener_socket.send_to(&response[..response_len], waiter.client_addr).await {
+                        eprintln!("Failed to send overloaded response to the client with error: {err}");
+                     }
+                  }
                }
             }
          }

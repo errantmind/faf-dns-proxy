@@ -47,50 +47,50 @@ impl PartialEq for ScheduledRefresh {
 
 type ArmedRefreshes = HashMap<crate::cache::CacheKey, (tokio::time::Instant, u64), rustc_hash::FxBuildHasher>;
 
-static REFRESH_TX: once_cell::sync::OnceCell<kanal::AsyncSender<crate::cache::RefreshEvent>> = once_cell::sync::OnceCell::new();
+static REFRESH_TX: once_cell::sync::OnceCell<crate::work_queue::Sender<crate::cache::RefreshEvent>> = once_cell::sync::OnceCell::new();
 
 pub fn start(
-   refresh_tx: kanal::AsyncSender<crate::cache::RefreshEvent>,
-   refresh_rx: kanal::AsyncReceiver<crate::cache::RefreshEvent>,
-   background_tx_channels: Vec<kanal::AsyncSender<crate::network::UpstreamQuery>>,
+   refresh_tx: crate::work_queue::Sender<crate::cache::RefreshEvent>,
+   refresh_rx: crate::work_queue::Receiver<crate::cache::RefreshEvent>,
+   background_tx_channels: Vec<crate::work_queue::Sender<crate::network::UpstreamQuery>>,
 ) {
    REFRESH_TX.set(refresh_tx).ok();
    tokio::task::spawn(run(refresh_rx, background_tx_channels));
 }
 
 pub fn schedule(event: crate::cache::RefreshEvent) {
-   if REFRESH_TX.get().is_none_or(|tx| tx.try_send(event.clone()) != Ok(true)) {
+   if REFRESH_TX.get().is_none_or(|tx| !tx.try_send(event.clone())) {
       crate::cache::answer_cache_disarm_refresh(&event.cache_key, event.generation);
       crate::stats::increment_refresh_skipped();
    }
 }
 
 async fn run(
-   refresh_rx: kanal::AsyncReceiver<crate::cache::RefreshEvent>,
-   background_tx_channels: Vec<kanal::AsyncSender<crate::network::UpstreamQuery>>,
+   refresh_rx: crate::work_queue::Receiver<crate::cache::RefreshEvent>,
+   background_tx_channels: Vec<crate::work_queue::Sender<crate::network::UpstreamQuery>>,
 ) {
    let semaphore = Arc::new(tokio::sync::Semaphore::new(crate::statics::BACKGROUND_REFRESH_CONCURRENCY));
    let mut schedule = BTreeSet::new();
    let mut armed =
       ArmedRefreshes::with_capacity_and_hasher(crate::statics::BACKGROUND_REFRESH_ACTIVE_LIMIT, rustc_hash::FxBuildHasher::default());
    loop {
-      while let Ok(Some(event)) = refresh_rx.try_recv() {
+      let mut admitted = 0;
+      for _ in 0..crate::statics::BACKGROUND_REFRESH_ACTIVE_LIMIT {
+         let Some(event) = refresh_rx.try_recv() else { break };
          admit(event, &mut schedule, &mut armed);
+         admitted += 1;
+      }
+      if admitted == crate::statics::BACKGROUND_REFRESH_ACTIVE_LIMIT {
+         tokio::task::yield_now().await;
       }
 
       let Some(next_due) = schedule.first().map(|event| event.due_at) else {
-         match refresh_rx.recv().await {
-            Ok(event) => admit(event, &mut schedule, &mut armed),
-            Err(_) => return,
-         }
+         refresh_rx.notified().await;
          continue;
       };
 
       tokio::select! {
-         event = refresh_rx.recv() => match event {
-            Ok(event) => admit(event, &mut schedule, &mut armed),
-            Err(_) => return,
-         },
+         biased;
          _ = tokio::time::sleep_until(next_due) => {
             let now = tokio::time::Instant::now();
             while schedule.first().is_some_and(|event| event.due_at <= now) {
@@ -98,7 +98,8 @@ async fn run(
                armed.remove(&event.cache_key);
                dispatch(event, &semaphore, &background_tx_channels, &mut schedule, &mut armed);
             }
-         }
+         },
+         _ = refresh_rx.notified() => (),
       }
    }
 }
@@ -124,7 +125,7 @@ fn admit(event: crate::cache::RefreshEvent, schedule: &mut BTreeSet<ScheduledRef
 fn dispatch(
    event: ScheduledRefresh,
    semaphore: &Arc<tokio::sync::Semaphore>,
-   background_tx_channels: &[kanal::AsyncSender<crate::network::UpstreamQuery>],
+   background_tx_channels: &[crate::work_queue::Sender<crate::network::UpstreamQuery>],
    schedule: &mut BTreeSet<ScheduledRefresh>,
    armed: &mut ArmedRefreshes,
 ) {
@@ -147,7 +148,14 @@ fn dispatch(
    data.extend_from_slice(&(query.len() as u16).to_be_bytes());
    data.extend_from_slice(&query);
    let message = crate::network::UpstreamQuery { data, deadline };
-   let sends = background_tx_channels.iter().filter(|tx| tx.try_send(message.clone()) == Ok(true)).count();
+   let mut sends = 0;
+   for (upstream_dns_index, tx) in background_tx_channels.iter().enumerate() {
+      if tx.try_send(message.clone()) {
+         sends += 1;
+      } else {
+         crate::network::report_upstream_failure(upstream_dns_index, crate::network::UpstreamFailure::BackgroundQueue, "full");
+      }
+   }
 
    if sends > 0 {
       if crate::cache::background_refresh_mark_sent(&event.cache_key, upstream_id) {

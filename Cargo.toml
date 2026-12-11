@@ -6,8 +6,8 @@ resolver = "2"
 
 [workspace.dependencies]
 # Common dependencies that can be shared across workspace members
-anyhow = "1.0.98"
-tokio = { version = "1.46.1", features = [
+anyhow = "1.0.105"
+tokio = { version = "1.54.1", features = [
     "rt-multi-thread",
     "net",
     "io-util", 
